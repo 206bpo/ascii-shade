@@ -2,19 +2,16 @@ use macroquad::prelude::*;
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 use xcap::{
-    Window, XCapError,
+    Window,
     image::{ImageBuffer, Rgba},
 };
 
 fn window_conf() -> Conf {
     Conf {
         window_title: String::from("ascii-shade"),
-        // window_width: 1000,
-        // window_height: 1000,
-        // window_resizable: false,
         high_dpi: true,
         platform: miniquad::conf::Platform {
-            // swap_interval: Some(24),
+            swap_interval: Some(1),
             ..Default::default()
         },
         ..Default::default()
@@ -23,8 +20,6 @@ fn window_conf() -> Conf {
 
 #[macroquad::main(window_conf)]
 async fn main() {
-    const MAX_ERROR_COUNT: usize = 5;
-    let mut retry_count: usize = 0;
     let mut cell_buff: String = String::new();
     print!("Choose cell size (default is 16): ");
     io::stdout().flush().expect("could not flush stdout");
@@ -110,20 +105,26 @@ fn apply_shader_and_render(
             cell_h = cell.min(height - cell_y);
 
             let (mut r_sum, mut g_sum, mut b_sum): (u32, u32, u32) = (0, 0, 0);
+            let mut start: usize;
+            let mut row: &[u8];
             for y in cell_y..cell_y + cell_h {
-                for x in cell_x..cell_x + cell_w {
-                    let i = y * stride + x * 4;
-                    let (r, g, b) = (bytes[i] as u32, bytes[i + 1] as u32, bytes[i + 2] as u32);
-                    r_sum += r;
-                    g_sum += g;
-                    b_sum += b;
+                start = y * stride + cell_x * 4;
+                row = &bytes[start..start + cell_w * 4];
+
+                for px in row.chunks_exact(4) {
+                    r_sum += px[0] as u32;
+                    g_sum += px[1] as u32;
+                    b_sum += px[2] as u32;
                 }
             }
             let n = (cell_w * cell_h) as u32;
             let (r, g, b) = (r_sum / n, g_sum / n, b_sum / n);
             let avg = (299 * r + 587 * g + 114 * b) / 1000;
-            let avg = ((avg as f32 / 255.0).powf(0.6) * 255.0) as u8; // <1 brightens mids
+            let avg = ((avg as f32 / 255.0).powf(0.6) * 255.0) as u8;
             let curr_char: char = char_for(avg);
+            if curr_char == ' ' {
+                continue;
+            }
             let m = r.max(g).max(b).max(1);
             let col = Color::from_rgba(
                 (r * 255 / m) as u8,
@@ -177,9 +178,4 @@ fn fit_to_screen(img_w: f32, img_h: f32) -> (f32, f32, f32, f32) {
     let scale = (sw / img_w).min(sh / img_h);
     let (w, h) = (img_w * scale, img_h * scale);
     ((sw - w) / 2.0, (sh - h) / 2.0, w, h)
-}
-
-fn handle_image_capture_error(error: XCapError) {
-    eprintln!("Fatal Error, can not recover:\n{error:#}");
-    panic!();
 }
