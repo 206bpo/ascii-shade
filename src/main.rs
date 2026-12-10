@@ -1,11 +1,9 @@
 use macroquad::prelude::*;
-use std::{
-    cell,
-    io::{self, Write, stdin},
-};
+use std::io::{self, Write};
+use std::time::{Duration, Instant};
 use xcap::{
     Window, XCapError,
-    image::{ImageBuffer, Rgba, imageops},
+    image::{ImageBuffer, Rgba},
 };
 
 fn window_conf() -> Conf {
@@ -16,7 +14,7 @@ fn window_conf() -> Conf {
         // window_resizable: false,
         high_dpi: true,
         platform: miniquad::conf::Platform {
-            swap_interval: Some(1),
+            // swap_interval: Some(24),
             ..Default::default()
         },
         ..Default::default()
@@ -28,7 +26,7 @@ async fn main() {
     const MAX_ERROR_COUNT: usize = 5;
     let mut retry_count: usize = 0;
     let mut cell_buff: String = String::new();
-    print!("Choose cell size (default is 32): ");
+    print!("Choose cell size (default is 16): ");
     io::stdout().flush().expect("could not flush stdout");
     io::stdin()
         .read_line(&mut cell_buff)
@@ -43,34 +41,39 @@ async fn main() {
 
     let window = select_window();
 
-    let mut image: ImageBuffer<Rgba<u8>, Vec<u8>>;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+
+    std::thread::spawn(move || {
+        loop {
+            match window.capture_image() {
+                Ok(img) => {
+                    // blocks until the render loop took the previous frame
+                    if tx.send(img).is_err() {
+                        break; // render side closed -> stop
+                    }
+                }
+                Err(e) => eprintln!("capture failed: {e}"),
+            }
+        }
+    });
+    // wait for the first frame (after spawning, or this blocks forever)
+    let mut image: ImageBuffer<Rgba<u8>, Vec<u8>> = rx.recv().expect("Capture thread Stopped");
+
     let font =
         load_ttf_font_from_bytes(include_bytes!("../assets/JetBrainsMono-Regular.ttf")).unwrap();
+    let mut i_render: Instant;
+    let mut t_render: Duration;
 
     loop {
         clear_background(BLACK);
-        image = match window.capture_image() {
-            Ok(s) => {
-                retry_count = 0;
-                s
-            }
-            Err(e) => {
-                println!(
-                    "Error Occurdes while capturing screen: {}\nretrying {} times more before exit",
-                    e,
-                    MAX_ERROR_COUNT - retry_count
-                );
-                if retry_count == MAX_ERROR_COUNT {
-                    handle_image_capture_error(e);
-                }
-                retry_count += 1;
-                next_frame().await;
-                continue;
-            }
-        };
+        // swap in a newer frame if one has arrived, otherwise redraw the old one
+        if let Ok(img) = rx.try_recv() {
+            image = img;
+        }
         let (img_w, img_h) = image.dimensions();
         let (x0, y0, w, _h) = fit_to_screen(img_w as f32, img_h as f32);
         let scale = w / img_w as f32;
+        i_render = Instant::now();
         apply_shader_and_render(
             img_w as usize,
             img_h as usize,
@@ -81,6 +84,8 @@ async fn main() {
             scale,
             &font,
         );
+        t_render = i_render.elapsed();
+        println!("Time to render: {:?} FPS: {}", t_render, get_fps());
         next_frame().await;
     }
 }
@@ -104,26 +109,21 @@ fn apply_shader_and_render(
             cell_w = cell.min(width - cell_x);
             cell_h = cell.min(height - cell_y);
 
-            let mut sum: u32 = 0;
             let (mut r_sum, mut g_sum, mut b_sum): (u32, u32, u32) = (0, 0, 0);
             for y in cell_y..cell_y + cell_h {
                 for x in cell_x..cell_x + cell_w {
                     let i = y * stride + x * 4;
                     let (r, g, b) = (bytes[i] as u32, bytes[i + 1] as u32, bytes[i + 2] as u32);
-                    sum += (299 * r + 587 * g + 114 * b) / 1000; // brightness 0..255
                     r_sum += r;
                     g_sum += g;
                     b_sum += b;
                 }
             }
-            let avg = (sum / (cell_w * cell_h) as u32) as u8;
-            let avg = ((avg as f32 / 255.0).powf(0.6) * 255.0) as u8; // <1 brightens mids
-            let curr_char: char = char_for(avg);
-            if curr_char == ' ' {
-                continue;
-            }
             let n = (cell_w * cell_h) as u32;
             let (r, g, b) = (r_sum / n, g_sum / n, b_sum / n);
+            let avg = (299 * r + 587 * g + 114 * b) / 1000;
+            let avg = ((avg as f32 / 255.0).powf(0.6) * 255.0) as u8; // <1 brightens mids
+            let curr_char: char = char_for(avg);
             let m = r.max(g).max(b).max(1);
             let col = Color::from_rgba(
                 (r * 255 / m) as u8,
