@@ -1,16 +1,49 @@
+//! ascii-shade: mirrors a desktop window as live, colored ASCII art.
+//!
+//! Structure:
+//! - A background thread captures the selected window as fast as the render
+//!   loop can consume frames and hands them over through a channel.
+//! - The render loop (macroquad, on the main thread) takes the newest frame,
+//!   splits it into square cells and draws one character per cell (see
+//!   [`shader`]). The character is chosen by the cell's brightness, its color
+//!   by the cell's hue. Characters are drawn from a pre-rendered glyph atlas
+//!   (see [`atlas`]).
+//!
+//! Capture runs on its own thread because `capture_image` can take tens of
+//! milliseconds; doing it inline would cap the frame rate at the capture speed.
+
+mod atlas;
+mod capture;
+mod shader;
+
+use atlas::GlyphAtlas;
 use macroquad::prelude::*;
-use std::io::{self, Write};
+use shader::ScreenMapping;
+use std::env;
+use std::io;
+use std::sync::mpsc::{Receiver, sync_channel};
 use std::time::{Duration, Instant};
-use xcap::{
-    Window,
-    image::{ImageBuffer, Rgba},
-};
+use xcap::Window;
+use xcap::image::RgbaImage;
+
+/// Embedded at compile time so the binary works from any directory.
+const FONT_BYTES: &[u8] = include_bytes!("../assets/JetBrainsMono-Regular.ttf");
+
+/// Cell size (in captured image pixels) used when the prompt is left empty.
+const DEFAULT_CELL_SIZE: usize = 16;
+
+/// A captured frame and how long capturing it took.
+type CapturedFrame = (RgbaImage, Duration);
 
 fn window_conf() -> Conf {
     Conf {
         window_title: String::from("ascii-shade"),
+        // Render at the display's native resolution. Without this, macOS
+        // renders at half resolution on Retina screens and upscales, which
+        // makes small glyphs blurry.
         high_dpi: true,
         platform: miniquad::conf::Platform {
+            // Sync to the display refresh rate (one frame per vblank).
             swap_interval: Some(1),
             ..Default::default()
         },
@@ -20,162 +53,129 @@ fn window_conf() -> Conf {
 
 #[macroquad::main(window_conf)]
 async fn main() {
-    let mut cell_buff: String = String::new();
-    print!("Choose cell size (default is 16): ");
-    io::stdout().flush().expect("could not flush stdout");
+    let draw_color = parse_args();
+
+    // Setup is read from the terminal. The macroquad window is already open at
+    // this point and will appear unresponsive until both prompts are answered.
+    let cell_size = read_cell_size();
+    let window = select_window();
+
+    let font = load_ttf_font_from_bytes(FONT_BYTES).unwrap();
+    let rx = spawn_capture_thread(window);
+
+    // Block for the first frame so `image` is always initialized. This must
+    // come after the thread is spawned, otherwise nothing could ever send.
+    let (mut image, mut t_capture) = rx.recv().expect("Capture thread Stopped");
+
+    // Built on the first frame and rebuilt whenever the on-screen cell size
+    // or the DPI scale changes (window resized or moved to another display),
+    // so glyphs are always drawn 1:1 in physical pixels.
+    let mut atlas: Option<GlyphAtlas> = None;
+
+    loop {
+        // Non-blocking: use a new frame if one arrived, otherwise redraw the
+        // last one. This keeps the render loop independent of capture speed.
+        if let Ok((img, t)) = rx.try_recv() {
+            image = img;
+            t_capture = t;
+        }
+        let mapping = ScreenMapping::fit_to_screen(image.width(), image.height());
+
+        // Cell size in screen points, used as the font size. A size of 0
+        // would draw nothing, hence the lower bound.
+        let font_size = ((cell_size as f32 * mapping.scale).round() as u16).max(1);
+        let dpi = screen_dpi_scale();
+        if atlas
+            .as_ref()
+            .is_none_or(|a| a.font_size() != font_size || a.dpi() != dpi)
+        {
+            atlas = Some(GlyphAtlas::new(shader::RAMP, &font, font_size, dpi));
+        }
+        let atlas = atlas.as_ref().unwrap();
+
+        clear_background(BLACK);
+        let i_render = Instant::now();
+        shader::render(&image, cell_size, mapping, draw_color, atlas);
+        let t_render = i_render.elapsed();
+        println!(
+            "Time to capture: {:?} Time to render: {:?} FPS: {}",
+            t_capture,
+            t_render,
+            get_fps()
+        );
+        next_frame().await;
+    }
+}
+
+/// Reads the command line. Returns whether cells are drawn in color: they are
+/// unless `-c` is given. Other arguments are ignored; more than one panics.
+fn parse_args() -> bool {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.len() > 1 {
+        panic!("too many arguments!");
+    }
+    !args.iter().any(|arg| arg == "-c")
+}
+
+/// Asks for the cell size on the terminal. Empty input picks the default.
+fn read_cell_size() -> usize {
+    let mut input = String::new();
+    println!("Choose cell size (default is {DEFAULT_CELL_SIZE}): ");
     io::stdin()
-        .read_line(&mut cell_buff)
+        .read_line(&mut input)
         .expect("could not read input");
-    let cell_size: usize = match cell_buff.trim() {
-        "" => 16,
+    let cell_size = match input.trim() {
+        "" => DEFAULT_CELL_SIZE,
         s => s.parse().expect("could not parse cell size"),
     };
     if cell_size < 2 {
         panic!("cell size must be at least 2");
     }
+    cell_size
+}
 
-    let window = select_window();
+/// Lists all open windows and lets the user pick one by index.
+fn select_window() -> Window {
+    let mut windows = Window::all().unwrap();
 
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    println!("Possible windows: ");
+    for (i, window) in windows.iter().enumerate() {
+        println!("{}: {}", i, window.title().unwrap());
+    }
+    let mut input = String::new();
+    io::stdin()
+        .read_line(&mut input)
+        .expect("unable to read input");
+    let index: usize = input.trim().parse().expect("input not a number");
+    if index >= windows.len() {
+        panic!("No valid window Picked");
+    }
+    windows.swap_remove(index)
+}
+
+/// Starts capturing `window` on a background thread and returns the receiving
+/// end of the frame channel. The thread stops once the receiver is dropped.
+fn spawn_capture_thread(window: Window) -> Receiver<CapturedFrame> {
+    // Capacity 1: the capture thread can be at most one frame ahead of the
+    // renderer, so the displayed frame is never more than one capture old and
+    // the thread does not burn CPU on frames that would be thrown away.
+    let (tx, rx) = sync_channel(1);
 
     std::thread::spawn(move || {
         loop {
-            match window.capture_image() {
+            let t = Instant::now();
+            let result = window.capture_image();
+            let t_capture = t.elapsed();
+            match result {
                 Ok(img) => {
-                    // blocks until the render loop took the previous frame
-                    if tx.send(img).is_err() {
-                        break; // render side closed -> stop
+                    if tx.send((img, t_capture)).is_err() {
+                        break;
                     }
                 }
                 Err(e) => eprintln!("capture failed: {e}"),
             }
         }
     });
-    // wait for the first frame (after spawning, or this blocks forever)
-    let mut image: ImageBuffer<Rgba<u8>, Vec<u8>> = rx.recv().expect("Capture thread Stopped");
 
-    let font =
-        load_ttf_font_from_bytes(include_bytes!("../assets/JetBrainsMono-Regular.ttf")).unwrap();
-    let mut i_render: Instant;
-    let mut t_render: Duration;
-
-    loop {
-        clear_background(BLACK);
-        // swap in a newer frame if one has arrived, otherwise redraw the old one
-        if let Ok(img) = rx.try_recv() {
-            image = img;
-        }
-        let (img_w, img_h) = image.dimensions();
-        let (x0, y0, w, _h) = fit_to_screen(img_w as f32, img_h as f32);
-        let scale = w / img_w as f32;
-        i_render = Instant::now();
-        apply_shader_and_render(
-            img_w as usize,
-            img_h as usize,
-            &image,
-            cell_size,
-            x0,
-            y0,
-            scale,
-            &font,
-        );
-        t_render = i_render.elapsed();
-        println!("Time to render: {:?} FPS: {}", t_render, get_fps());
-        next_frame().await;
-    }
-}
-
-fn apply_shader_and_render(
-    width: usize,
-    height: usize,
-    bytes: &[u8],
-    cell: usize,
-    x0: f32,
-    y0: f32,
-    scale: f32,
-    font: &Font,
-) {
-    let mut buf = [0u8; 4];
-    let stride = width * 4;
-    let mut cell_w: usize;
-    let mut cell_h: usize;
-    for cell_y in (0..height).step_by(cell) {
-        for cell_x in (0..width).step_by(cell) {
-            cell_w = cell.min(width - cell_x);
-            cell_h = cell.min(height - cell_y);
-
-            let (mut r_sum, mut g_sum, mut b_sum): (u32, u32, u32) = (0, 0, 0);
-            let mut start: usize;
-            let mut row: &[u8];
-            for y in cell_y..cell_y + cell_h {
-                start = y * stride + cell_x * 4;
-                row = &bytes[start..start + cell_w * 4];
-
-                for px in row.chunks_exact(4) {
-                    r_sum += px[0] as u32;
-                    g_sum += px[1] as u32;
-                    b_sum += px[2] as u32;
-                }
-            }
-            let n = (cell_w * cell_h) as u32;
-            let (r, g, b) = (r_sum / n, g_sum / n, b_sum / n);
-            let avg = (299 * r + 587 * g + 114 * b) / 1000;
-            let avg = ((avg as f32 / 255.0).powf(0.6) * 255.0) as u8;
-            let curr_char: char = char_for(avg);
-            if curr_char == ' ' {
-                continue;
-            }
-            let m = r.max(g).max(b).max(1);
-            let col = Color::from_rgba(
-                (r * 255 / m) as u8,
-                (g * 255 / m) as u8,
-                (b * 255 / m) as u8,
-                255,
-            );
-            draw_text_ex(
-                curr_char.encode_utf8(&mut buf),
-                x0 + cell_x as f32 * scale,
-                y0 + (cell_y + cell_h) as f32 * scale,
-                TextParams {
-                    font: Some(font),
-                    font_size: ((cell as f32 * scale).round() as u16).max(1),
-                    font_scale: 1.0,
-                    color: col,
-                    ..Default::default()
-                },
-            );
-        }
-    }
-}
-
-const RAMP: &[u8] = b" .,:;i1tfLCG08@#";
-fn char_for(brightness: u8) -> char {
-    RAMP[brightness as usize * (RAMP.len() - 1) / 255] as char
-}
-
-fn select_window() -> Window {
-    let windows = Window::all().unwrap();
-    let mut open_windows: Vec<(String, Window)> = Vec::new();
-
-    println!("Possible windows: ");
-    for (i, window) in windows.into_iter().enumerate() {
-        open_windows.push((window.title().unwrap(), window.clone()));
-        println!("{}: {}", i, window.title().unwrap());
-    }
-    let mut input: String = String::new();
-    io::stdin()
-        .read_line(&mut input)
-        .expect("unable to read input");
-    let index: usize = input.trim().parse().expect("input not a number");
-    if index >= open_windows.len() {
-        panic!("No valid window Picked");
-    }
-    open_windows.get(index).unwrap().1.clone()
-}
-
-fn fit_to_screen(img_w: f32, img_h: f32) -> (f32, f32, f32, f32) {
-    let (sw, sh) = (screen_width(), screen_height());
-    let scale = (sw / img_w).min(sh / img_h);
-    let (w, h) = (img_w * scale, img_h * scale);
-    ((sw - w) / 2.0, (sh - h) / 2.0, w, h)
+    rx
 }

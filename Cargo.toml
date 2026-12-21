@@ -5,4 +5,8 @@ edition = "2024"
 
 [dependencies]
 macroquad = "0.4.16"
+screencapturekit = "12.0.2"
 xcap = "0.9.8"
+
+[profile.dev.package.'*']
+opt-level = 3
