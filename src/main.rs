@@ -8,6 +8,8 @@
 //!   [`shader`]). The character is chosen by the cell's brightness, its color
 //!   by the cell's hue. Characters are drawn from a pre-rendered glyph atlas
 //!   (see [`atlas`]).
+//! - [`capture`] is a work-in-progress ScreenCaptureKit backend, meant to
+//!   replace `xcap` for faster capture. It is not used yet.
 //!
 //! Capture runs on its own thread because `capture_image` can take tens of
 //! milliseconds; doing it inline would cap the frame rate at the capture speed.
@@ -35,6 +37,7 @@ const DEFAULT_CELL_SIZE: usize = 16;
 /// A captured frame and how long capturing it took.
 type CapturedFrame = (RgbaImage, Duration);
 
+/// Window settings for macroquad: title, native high-DPI rendering and vsync.
 fn window_conf() -> Conf {
     Conf {
         window_title: String::from("ascii-shade"),
